@@ -2,10 +2,10 @@ import os
 import gc
 import time
 import math
+import ctypes
+import xml.etree.ElementTree as ET
 import numpy as np
-import yourdfpy
 import viser
-from viser.extras import ViserUrdf
 
 from ov_kin.as_over_dog_open_kinematics import (
     AsOvDogOpenBennettSolver,
@@ -91,78 +91,172 @@ def _mem_mb() -> float:
 def _log_mem(tag: str) -> None:
     print(f"[mem] {tag}: {_mem_mb():.1f} MB", flush=True)
 
-_urdf_cache: dict[str, yourdfpy.URDF] = {}
+def _trim_memory() -> None:
+    """Return freed heap pages to the OS on Linux/glibc."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 _solver_cache: dict = {}
 _current_morph: str | None = None
 
-def _strip_urdf_meshes(urdf: yourdfpy.URDF) -> None:
-    """彻底释放 mesh 几何，但保留 joint/link 拓扑（update_cfg 需要它）。"""
-    # 1) 清 trimesh.Scene
-    for attr in ("scene", "collision_scene", "scene_collision"):
-        scene = getattr(urdf, attr, None)
-        if scene is not None and hasattr(scene, "geometry"):
+
+def _rpy_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
+    """Convert URDF extrinsic XYZ (intrinsic ZYX) RPY angles to (w, x, y, z) quaternion."""
+    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
+    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
+    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
+    w = cr * cp * cy + sr * sp * sy
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    return (w, x, y, z)
+
+
+def _quat_mul_wxyz(
+    q1: tuple[float, float, float, float],
+    q2: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return (
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    )
+
+
+def _axis_angle_to_quat_wxyz(
+    axis: tuple[float, float, float], angle: float
+) -> tuple[float, float, float, float]:
+    half = angle * 0.5
+    s = math.sin(half)
+    return (math.cos(half), axis[0] * s, axis[1] * s, axis[2] * s)
+
+
+def _parse_origin(elem: ET.Element | None) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    if elem is None:
+        return (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
+    xyz = tuple(float(v) for v in elem.attrib.get("xyz", "0 0 0").split())
+    rpy = tuple(float(v) for v in elem.attrib.get("rpy", "0 0 0").split())
+    return xyz, _rpy_to_quat_wxyz(*rpy)
+
+
+class LiteViserUrdf:
+    """Lightweight URDF visualizer that streams raw .glb bytes via add_glb without trimesh/yourdfpy."""
+
+    def __init__(
+        self,
+        client: viser.ClientHandle,
+        urdf_path: str,
+        asset_dir: str,
+        root_node_name: str = "/robot",
+    ) -> None:
+        self._root_frame = client.scene.add_frame(root_node_name, show_axes=False)
+        self._joint_frames: dict[str, tuple[viser.FrameHandle, tuple[float, float, float, float], tuple[float, float, float]]] = {}
+
+        root = ET.parse(urdf_path).getroot()
+        links_visuals: dict[str, list[tuple[str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]]] = {}
+        for link_el in root.findall("link"):
+            lname = link_el.attrib["name"]
+            visuals = []
+            for vis_el in link_el.findall("visual"):
+                mesh_el = vis_el.find("geometry/mesh")
+                if mesh_el is None:
+                    continue
+                xyz, wxyz = _parse_origin(vis_el.find("origin"))
+                scale_vals = tuple(float(v) for v in mesh_el.attrib.get("scale", "1 1 1").split())
+                scale = scale_vals if len(scale_vals) == 3 else (scale_vals[0], scale_vals[0], scale_vals[0])
+                visuals.append((mesh_el.attrib["filename"], xyz, wxyz, scale))
+            links_visuals[lname] = visuals
+
+        children_by_parent: dict[str, list[tuple[str, str, str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]]] = {}
+        child_links: set[str] = set()
+        for joint_el in root.findall("joint"):
+            jname = joint_el.attrib["name"]
+            jtype = joint_el.attrib.get("type", "fixed")
+            parent_name = joint_el.find("parent").attrib["link"]
+            child_name = joint_el.find("child").attrib["link"]
+            xyz, wxyz = _parse_origin(joint_el.find("origin"))
+            axis_el = joint_el.find("axis")
+            axis_raw = tuple(float(v) for v in axis_el.attrib.get("xyz", "1 0 0").split()) if axis_el is not None else (1.0, 0.0, 0.0)
+            norm = math.sqrt(axis_raw[0] ** 2 + axis_raw[1] ** 2 + axis_raw[2] ** 2) or 1.0
+            axis = (axis_raw[0] / norm, axis_raw[1] / norm, axis_raw[2] / norm)
+            children_by_parent.setdefault(parent_name, []).append(
+                (jname, jtype, child_name, xyz, wxyz, axis)
+            )
+            child_links.add(child_name)
+
+        root_links = [lname for lname in links_visuals if lname not in child_links]
+        glb_cache: dict[str, bytes] = {}
+
+        def _attach_link(link_name: str, parent_path: str) -> None:
+            link_path = f"{parent_path}/{link_name}"
+            for idx, (rel_mesh, v_xyz, v_wxyz, scale) in enumerate(links_visuals.get(link_name, [])):
+                mesh_path = os.path.join(asset_dir, rel_mesh)
+                if mesh_path not in glb_cache:
+                    with open(mesh_path, "rb") as f:
+                        glb_cache[mesh_path] = f.read()
+                client.scene.add_glb(
+                    name=f"{link_path}/visual_{idx}",
+                    glb_data=glb_cache[mesh_path],
+                    scale=scale,
+                    wxyz=v_wxyz,
+                    position=v_xyz,
+                )
+
+            for jname, jtype, child_name, j_xyz, j_wxyz, axis in children_by_parent.get(link_name, []):
+                child_path = f"{link_path}/{child_name}"
+                frame = client.scene.add_frame(
+                    child_path,
+                    show_axes=False,
+                    wxyz=j_wxyz,
+                    position=j_xyz,
+                )
+                if jtype in ("revolute", "continuous"):
+                    self._joint_frames[jname] = (frame, j_wxyz, axis)
+                _attach_link(child_name, link_path)
+
+        for root_link in root_links:
+            client.scene.add_frame(f"{root_node_name}/{root_link}", show_axes=False)
+            _attach_link(root_link, root_node_name)
+
+        glb_cache.clear()
+
+    def update_cfg(self, cfg: dict[str, float]) -> None:
+        for jname, angle in cfg.items():
+            entry = self._joint_frames.get(jname)
+            if entry is None:
+                continue
+            frame, q_origin, axis = entry
+            frame.wxyz = _quat_mul_wxyz(q_origin, _axis_angle_to_quat_wxyz(axis, angle))
+
+    def remove(self) -> None:
+        if self._root_frame is not None:
             try:
-                scene.geometry.clear()
+                self._root_frame.remove()
             except Exception:
                 pass
+            self._root_frame = None
+        self._joint_frames.clear()
 
-    # 2) 清 robot 里的 visuals / collisions（这是 135 MB 的真正来源）
-    robot = getattr(urdf, "robot", None)
-    if robot is not None:
-        for link in getattr(robot, "links", []) or []:
-            for v in getattr(link, "visuals", []) or []:
-                g = getattr(v, "geometry", None)
-                if g is not None:
-                    if hasattr(g, "meshes"):
-                        g.meshes = []
-                    if hasattr(g, "mesh"):
-                        g.mesh = None
-            for c in getattr(link, "collisions", []) or []:
-                g = getattr(c, "geometry", None)
-                if g is not None:
-                    if hasattr(g, "meshes"):
-                        g.meshes = []
-                    if hasattr(g, "mesh"):
-                        g.mesh = None
 
 def _evict_other_morphs(keep: str) -> None:
-    """Drop every morph except `keep` from the caches, then GC."""
+    """Drop every morph except `keep` from the solver cache, then GC."""
     global _current_morph
     if _current_morph == keep:
         return
-    for name in list(_urdf_cache.keys()):
-        if name != keep:
-            _strip_urdf_meshes(_urdf_cache.pop(name))
     for name in list(_solver_cache.keys()):
         if name != keep:
             _solver_cache.pop(name)
     _current_morph = keep
-    gc.collect()
+    _trim_memory()
     _log_mem(f"after eviction (keep={keep})")
 
-def _load_urdf(morph: str) -> yourdfpy.URDF:
-    # 关掉我们不需要的东西，减少内存
-    return yourdfpy.URDF.load(
-        URDF_PATHS[morph],
-        mesh_dir=ASSET_DIR,
-        build_scene_graph=True,
-        build_collision_scene_graph=False,
-        load_collision_meshes=False,
-    )
-
-def get_urdf(morph: str) -> yourdfpy.URDF:
-    """URDF **with meshes**, needed to construct a ViserUrdf."""
-    _evict_other_morphs(morph)
-    cached = _urdf_cache.get(morph)
-    if cached is not None:
-        scene = getattr(cached, "scene", None)
-        if scene is not None and len(getattr(scene, "geometry", {})) > 0:
-            return cached
-    _log_mem(f"loading URDF meshes for {morph}")
-    urdf = _load_urdf(morph)
-    _urdf_cache[morph] = urdf
-    _log_mem(f"loaded URDF meshes for {morph}")
-    return urdf
 
 def get_solver(morph: str):
     _evict_other_morphs(morph)
@@ -194,7 +288,8 @@ def compute_urdf_joint_dict(solver, act_pos: np.ndarray) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 # 3. Viser server & per-client session
 # ---------------------------------------------------------------------------
-server = viser.ViserServer(host="0.0.0.0", port=7860, label="AsOverDog Kinematics")
+port = int(os.environ.get("PORT", 7860))
+server = viser.ViserServer(host="0.0.0.0", port=port, label="AsOverDog Kinematics")
 _log_mem("after ViserServer init")
 _active_clients: set[int] = set()
 
@@ -223,40 +318,23 @@ def handle_new_client(client: viser.ClientHandle) -> None:
         "viser_urdf": None,
     }
 
-    # ⬅️ 改动：加 release_after 参数，创建 ViserUrdf 后可选择立即剥离 mesh
     def load_urdf_for_client(morph_name: str):
-        # 1) 先移除旧 ViserUrdf
         if state["viser_urdf"] is not None:
-            try:
-                state["viser_urdf"].remove()
-            except Exception:
-                pass
+            state["viser_urdf"].remove()
             state["viser_urdf"] = None
-            gc.collect()
-            _log_mem("after removing old ViserUrdf")
+            _trim_memory()
+            _log_mem("after removing old LiteViserUrdf")
 
-        # 2) 从磁盘新鲜加载 URDF（不走缓存，避免遗留引用）
-        _log_mem(f"loading URDF meshes for {morph_name}")
-        urdf = yourdfpy.URDF.load(
-            URDF_PATHS[morph_name],
-            mesh_dir=ASSET_DIR,
-            build_collision_scene_graph=False,
-            load_collision_meshes=False,
+        _log_mem(f"loading LiteViserUrdf for {morph_name}")
+        state["viser_urdf"] = LiteViserUrdf(
+            client,
+            urdf_path=URDF_PATHS[morph_name],
+            asset_dir=ASSET_DIR,
+            root_node_name="/robot",
         )
-        _log_mem(f"loaded URDF meshes for {morph_name}")
+        _trim_memory()
+        _log_mem(f"after loading LiteViserUrdf for {morph_name}")
 
-        # 3) 创建 ViserUrdf（此刻 mesh 已推送给浏览器）
-        state["viser_urdf"] = ViserUrdf(
-            client, urdf_or_path=urdf, root_node_name="/robot"
-        )
-        _log_mem(f"after building ViserUrdf for {morph_name}")
-
-        # 4) 立即剥离 URDF 的 mesh —— ViserUrdf._urdf 仍引用它，但 update_cfg 只需要拓扑
-        _strip_urdf_meshes(urdf)
-        gc.collect()
-        _log_mem(f"after stripping meshes for {morph_name}")
-
-    # 默认不剥离，切换回来时无需重载。内存仍不够就改成 True。
     load_urdf_for_client(state["morph"])
 
     # --- Top GUI ---
@@ -431,11 +509,12 @@ def handle_new_client(client: viser.ClientHandle) -> None:
 
 @server.on_client_disconnect
 def handle_disconnect(client: viser.ClientHandle) -> None:
-    gc.collect()
+    _active_clients.discard(client.client_id)
+    _trim_memory()
     _log_mem("client disconnected")
 
 if __name__ == "__main__":
     _log_mem("startup complete")
-    print("Viser server running at http://localhost:7860")
+    print(f"Viser server running at http://localhost:{port}")
     while True:
         time.sleep(1.0)
